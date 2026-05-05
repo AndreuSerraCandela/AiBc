@@ -1,0 +1,42 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+       
+        {
+            
+            "type": "al",
+            "request": "launch",
+            "name": "local",
+            "server": "http://localhost:8080/BC270",
+            "serverInstance": "BC270",
+            "authentication": "Windows",
+            "tenant": "default",
+            "environmentType": "OnPrem",
+            "schemaUpdateMode": "ForceSync",
+            "breakOnError": true,
+            "launchBrowser": true,
+            "enableLongRunningSqlStatements": true,
+            "enableSqlInformationDebugger": true,
+            "port": 7049,
+            "debugServer": 7049
+        },
+        {
+            "type": "al",
+            "request": "launch",
+            "name": "Server",
+            "server": "http://192.168.10.226:8080/POWERBI",
+            "serverInstance": "POWERBI",
+            "authentication": "UserPassword",
+            "tenant": "default",
+            "environmentType": "OnPrem",
+            "schemaUpdateMode": "ForceSync",
+            "breakOnError": true,
+            "launchBrowser": true,
+            "enableLongRunningSqlStatements": true,
+            "enableSqlInformationDebugger": true,
+            "port": 49049,
+            "debugServer": 49049
+        }
+
+    ]
+}
