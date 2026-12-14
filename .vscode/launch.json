@@ -11,7 +11,6 @@
             "serverInstance": "BC270",
             "authentication": "Windows",
             "tenant": "default",
-            "environmentType": "OnPrem",
             "schemaUpdateMode": "ForceSync",
             "breakOnError": true,
             "launchBrowser": true,
@@ -28,7 +27,6 @@
             "serverInstance": "POWERBI",
             "authentication": "UserPassword",
             "tenant": "default",
-            "environmentType": "OnPrem",
             "schemaUpdateMode": "ForceSync",
             "breakOnError": true,
             "launchBrowser": true,
@@ -36,7 +34,21 @@
             "enableSqlInformationDebugger": true,
             "port": 49049,
             "debugServer": 49049
-        }
+        },
+        {
+           
+                "name": "Sandbox",
+                "request": "launch",
+                "type": "al",
+                "environmentType": "Sandbox",
+                "environmentName": "Sandbox",
+                "schemaUpdateMode": "Synchronize",
+                "breakOnError": true,
+                "launchBrowser": true
+              
+        
+          }
+          
 
     ]
 }
