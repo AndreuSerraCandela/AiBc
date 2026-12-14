@@ -1,0 +1,7 @@
+*.app
+.alpackages/
+.vscode/.alcache/
+.vscode/.altemplates/
+*.flf
+.env
+*.env

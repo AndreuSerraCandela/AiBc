@@ -2,7 +2,7 @@
   "id": "ed0103e4-20b3-4d3e-95f0-e07f97d07536",
   "name": "AIbc",
   "publisher": "Andreu by Malla",
-  "version": "1.0.0.2",
+  "version": "1.0.0.13",
   "brief": "",
   "description": "",
   "privacyStatement": "",
@@ -10,7 +10,18 @@
   "help": "",
   "url": "",
   "logo": "",
-  "dependencies": [],
+  "dependencies": [
+    {
+      "id": "7a7d3479-e693-4f3d-8336-aac424523182",
+      "name": "Malla Wave 2.0",
+      "publisher": "Grupo Malla by Andreu",
+      "version": "2.1.6.1"
+    },
+    { "id": "7a7d3479-e693-4f3d-8336-aac424523186",
+    "name": "Ocr Malla",
+    "publisher": "Andreu Serra",
+    "version": "2.1.3.2"}
+  ],
   "screenshots": [],
   "platform": "27.0.0.0",
   "application": "27.0.0.0",

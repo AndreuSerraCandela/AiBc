@@ -1,5 +1,137 @@
 codeunit 50020 "LLM Import Management"
 {
+    procedure ComprobarLicenciaYDesinstalarSiProcede()
+    var
+        Client: HttpClient;
+        RequestMsg: HttpRequestMessage;
+        ResponseMsg: HttpResponseMessage;
+        Url: Text;
+        ExtId: Text;
+        Body: Text;
+        EncKey: Text;
+        Json: JsonObject;
+        T: JsonToken;
+        Blocked: Boolean;
+        Perpetual: Boolean;
+        EndTxt: Text;
+        EndDate: Date;
+        TodayDate: Date;
+        ModuleInfo: ModuleInfo;
+
+
+    begin
+        NavApp.GetCurrentModuleInfo(ModuleInfo);
+        ExtId := ModuleInfo.Id();
+        Url := 'http://localhost:5000/api/v1/license-key?extension_id=' + LowerCase(ExtId);
+
+        RequestMsg.SetRequestUri(Url);
+        RequestMsg.Method('GET');
+        // Si usas MYBELIC_API_TOKEN:
+        // RequestMsg.GetHeaders().Add('X-MyBeLic-Token', 'tu-token-secreto');
+
+        if not Client.Send(RequestMsg, ResponseMsg) then
+            Error('No se pudo contactar con el servidor de licencias.');
+
+        ResponseMsg.Content().ReadAs(Body);
+
+        if ResponseMsg.HttpStatusCode() = 404 then begin
+            DesinstalarMiExtension();
+            exit;
+        end;
+
+        if not ResponseMsg.IsSuccessStatusCode() then
+            Error(StrSubstNo('Licencias: HTTP %1 %2', ResponseMsg.HttpStatusCode(), Body));
+
+        if not Json.ReadFrom(Body) then
+            Error('Respuesta JSON no válida.');
+
+        if not Json.Get('encrypted_key', T) then
+            Error('Falta encrypted_key en la respuesta.');
+        if not T.IsValue() then
+            Error('encrypted_key no es un valor JSON.');
+        if T.AsValue().IsNull() then
+            Error('encrypted_key es null.');
+        EncKey := T.AsValue().AsText();
+
+        // Aquí debe ir el descifrado AES-256-CBC del hex EncKey con el mismo secreto
+        // que MYBELIC_LICENSE_SECRET (normalmente vía dotnet interop On-Prem, o un
+        // Codeunit auxiliar en C#). Sin descifrar no puedes leer p, b, e.
+        //
+        // Si descifraras y obtuvieras el JSON en Text (p.ej. PlainJson):
+        //   Json2.ReadFrom(PlainJson);
+        //   Blocked := Json2.GetInteger('b') = 1;
+        //   Perpetual := Json2.GetInteger('p') = 1;
+        //   EndTxt := Json2.GetText('e'); // '' o 'YYYYMMDD'
+        //
+        // Pseudocódigo tras tener Blocked, Perpetual, EndTxt:
+        TodayDate := Today();
+        if Blocked then
+            DesinstalarMiExtension()
+        else if not Perpetual then begin
+            if EndTxt = '' then
+                DesinstalarMiExtension()
+            else begin
+                EndDate := Text2DateYYYYMMDD(EndTxt); // implementar conversión
+                if TodayDate > EndDate then
+                    DesinstalarMiExtension();
+            end;
+        end;
+    end;
+
+    // Conversión auxiliar (idea): leer YYYYMMDD a Date.
+    local procedure Text2DateYYYYMMDD(Txt: Text): Date
+    var
+        Y: Integer;
+        M: Integer;
+        D: Integer;
+    begin
+        if StrLen(Txt) <> 8 then
+            Error('Fecha fin inválida en token.');
+        Evaluate(Y, CopyStr(Txt, 1, 4));
+        Evaluate(M, CopyStr(Txt, 5, 2));
+        Evaluate(D, CopyStr(Txt, 7, 2));
+        exit(DMY2DATE(D, M, Y));
+    end;
+
+    // Desinstalar extensión (nombre de API según versión de BC)
+
+    // Microsoft ha expuesto distintos codeunits según plataforma y versión. Ajusta el
+    //nombre real de tu instalación (búsqueda en símbolos: "Uninstall" / "Extension").
+
+    // Patrón habitual (On-Prem / versiones con Extension Management):
+
+    local procedure DesinstalarMiExtension()
+    var
+        ModuleInfo: ModuleInfo;
+        ExtMgmt: Codeunit "Extension Management"; // el ID/nombre puede variar
+    begin
+        NavApp.GetCurrentModuleInfo(ModuleInfo);
+        // Ejemplo orientativo — validar en tu BC:
+        ExtMgmt.UninstallExtension(ModuleInfo.PackageId(), false);
+        //
+        // Si tu plataforma expone otro procedimiento (p.ej. NavApp, ExtensionMarketplace),
+        // sustituye esta llamada por el API soportado en tu build.
+    end;
+
+    //    Notas:
+    //    - No puedes desinstalar la extensión que está ejecutando el propio código de
+    //      comprobación dentro del mismo proceso de forma trivial; lo habitual es tener
+    //      una extensión "loader" pequeña que comprueba la licencia y desinstala OTRA
+    //      extensión (paquete distinto), o programar la desinstalación vía tarea / sesión.
+    //    - En SaaS las restricciones de dotnet y de desinstalación automática son mayores;
+    //      valora comprobar licencia en servidor y bloquear uso sin desinstalar.
+
+    // 5) Resumen criptográfico (para implementar el descifrado en C#/AL)
+
+    //    - Entrada: cadena hex de 128 caracteres -> 64 bytes.
+    //    - Bytes 0-15: IV.
+    //    - Bytes 16-63: ciphertext (48 bytes).
+    //    - Clave AES: SHA256( UTF8(MYBELIC_LICENSE_SECRET) ) -> 32 bytes.
+    //    - Modo: CBC, PKCS7 al desencriptar.
+    //    - Tras quitar PKCS7: quedan 32 bytes; eliminar bytes 0x00 finales; UTF-8 -> JSON.
+
+    // ================================================================================
+
 
 
     procedure OpenImportWorksheet(var PurchHeader: Record "Purchase Header")
@@ -96,7 +228,7 @@ codeunit 50020 "LLM Import Management"
         exit(StrLen(Base64Out) > 0);
     end;
 
-    procedure CallUtilesIAProcess(Base64Pdf: Text; var PurchaseHistoryLines: JsonArray; var CompanyInfo: Record "Company Information"; var AssistantText: Text): Boolean
+    procedure CallUtilesIAProcess(Base64Pdf: Text; VendorNo: Code[20]; var PurchaseHistoryLines: JsonArray; var CompanyInfo: Record "Company Information"; var AssistantText: Text): Boolean
     var
         HttpClient: HttpClient;
         HttpContent: HttpContent;
@@ -117,6 +249,7 @@ codeunit 50020 "LLM Import Management"
         JsonReq.Add('pdf_base64', Base64Pdf);
         JsonReq.Add('api_url', CompanyInfo."LLM Endpoint URL");
         JsonReq.Add('model_name', CompanyInfo."LLM Model Name");
+        JsonReq.Add('vendor_no', VendorNo);
         Ctx := CompanyInfo."LLM Context Length";
         if Ctx <= 0 then
             Ctx := 32768;
@@ -153,7 +286,51 @@ codeunit 50020 "LLM Import Management"
             exit(false);
         end;
 
+        if not UtilesIAResponseAssistantJsonOk(FullBody) then begin
+            if UtilesIAResponseAssistantJsonPartial(FullBody) then
+                AssistantText := StrSubstNo(
+                  'UtilesIA: el LLM devolvió JSON incompleto (solo parte de las líneas; p. ej. comillas en descripción). No se importó. Recorte: %1',
+                  CopyStr(AssistantText, 1, 400))
+            else
+                AssistantText := StrSubstNo(
+                  'UtilesIA: el LLM no devolvió JSON válido (assistant_json_ok=false). ¿PDF escaneado sin OCR? Recorte: %1',
+                  CopyStr(AssistantText, 1, 400));
+            exit(false);
+        end;
+
         exit(true);
+    end;
+
+    local procedure UtilesIAResponseAssistantJsonOk(FullBody: Text): Boolean
+    var
+        JsonRoot: JsonObject;
+        Tok: JsonToken;
+    begin
+        if not JsonRoot.ReadFrom(FullBody) then
+            exit(true);
+        if not JsonRoot.Get('assistant_json_ok', Tok) then
+            exit(true);
+        if not Tok.IsValue() then
+            exit(true);
+        if Tok.AsValue().IsNull() then
+            exit(true);
+        exit(Tok.AsValue().AsBoolean());
+    end;
+
+    local procedure UtilesIAResponseAssistantJsonPartial(FullBody: Text): Boolean
+    var
+        JsonRoot: JsonObject;
+        Tok: JsonToken;
+    begin
+        if not JsonRoot.ReadFrom(FullBody) then
+            exit(false);
+        if not JsonRoot.Get('assistant_json_partial', Tok) then
+            exit(false);
+        if not Tok.IsValue() then
+            exit(false);
+        if Tok.AsValue().IsNull() then
+            exit(false);
+        exit(Tok.AsValue().AsBoolean());
     end;
 
     procedure BuildPurchaseHistoryJsonLines(VendorNo: Code[20]; MaxLines: Integer; var Lines: JsonArray)
@@ -362,6 +539,9 @@ codeunit 50020 "LLM Import Management"
         Qty: Decimal;
         Cost: Decimal;
         DtoPct: Decimal;
+        LineAmount: Decimal;
+        GrossUnitCost: Decimal;
+        NetUnitCost: Decimal;
         VItem: Text;
     begin
         Buf.Reset();
@@ -382,10 +562,9 @@ codeunit 50020 "LLM Import Management"
             if Desc = '' then
                 Desc := GetJsonText(Obj, 'descripcion');
             Buf.Description := CopyStr(Desc, 1, MaxStrLen(Buf.Description));
-            Qty := GetJsonDecimal(Obj, 'quantity');
+            Qty := GetJsonQuantity(Obj, 'cantidad');
             if Qty = 0 then
-                Qty := GetJsonDecimal(Obj, 'cantidad');
-            Buf.Quantity := Qty;
+                Qty := GetJsonQuantity(Obj, 'quantity');
             Cost := GetJsonDecimal(Obj, 'directUnitCost');
             if Cost = 0 then
                 Cost := GetJsonDecimal(Obj, 'precioNeto');
@@ -395,7 +574,6 @@ codeunit 50020 "LLM Import Management"
                 Cost := GetJsonDecimal(Obj, 'precioUnitario');
             if Cost = 0 then
                 Cost := GetJsonDecimal(Obj, 'unitPrice');
-            Buf."Direct Unit Cost" := Cost;
 
             DtoPct := GetJsonDecimal(Obj, 'lineDiscountPct');
             if DtoPct = 0 then
@@ -405,6 +583,40 @@ codeunit 50020 "LLM Import Management"
             if DtoPct = 0 then
                 DtoPct := GetJsonDecimal(Obj, 'documentDiscountPct');
             If DtoPct < 0 Then DtoPct := DtoPct * -1;
+
+            LineAmount := GetJsonDecimal(Obj, 'lineAmount');
+            if LineAmount = 0 then
+                LineAmount := GetJsonDecimal(Obj, 'importe');
+            if LineAmount = 0 then
+                LineAmount := GetJsonDecimal(Obj, 'importeLinea');
+            if LineAmount = 0 then
+                LineAmount := GetJsonDecimal(Obj, 'amount');
+            if LineAmount = 0 then
+                LineAmount := GetJsonDecimal(Obj, 'lineTotal');
+
+            GrossUnitCost := GetJsonDecimal(Obj, 'grossUnitCost');
+            if GrossUnitCost = 0 then
+                GrossUnitCost := GetJsonDecimal(Obj, 'listUnitPrice');
+            if GrossUnitCost = 0 then
+                GrossUnitCost := GetJsonDecimal(Obj, 'grossUnitPrice');
+            if GrossUnitCost = 0 then
+                GrossUnitCost := GetJsonDecimal(Obj, 'precio');
+            if GrossUnitCost = 0 then
+                GrossUnitCost := GetJsonDecimal(Obj, 'precioUnitario');
+            if GrossUnitCost = 0 then
+                GrossUnitCost := GetJsonDecimal(Obj, 'unitPrice');
+
+            NetUnitCost := GetJsonDecimal(Obj, 'netUnitCost');
+            if NetUnitCost = 0 then
+                NetUnitCost := GetJsonDecimal(Obj, 'netUnitPrice');
+            if NetUnitCost = 0 then
+                NetUnitCost := GetJsonDecimal(Obj, 'precioNeto');
+            if NetUnitCost = 0 then
+                NetUnitCost := GetJsonDecimal(Obj, 'neto');
+
+            CorrectQuantityFromLineAmount(Qty, Cost, DtoPct, LineAmount, GrossUnitCost, NetUnitCost);
+            Buf.Quantity := Qty;
+            Buf."Direct Unit Cost" := Cost;
             Buf."Line discount %" := DtoPct;
 
             VItem := GetJsonText(Obj, 'vendorItemNo');
@@ -412,6 +624,8 @@ codeunit 50020 "LLM Import Management"
                 VItem := GetJsonText(Obj, 'codigoProveedor');
             Buf."Vendor Item No." := CopyStr(VItem, 1, MaxStrLen(Buf."Vendor Item No."));
             ApplyLineTypeAndNoFromJson(Obj, Buf);
+            if PurchaseImportLineAlreadyInBuffer(Buf) then
+                continue;
             buf.Finished := true;
             Buf.Insert();
         end;
@@ -516,6 +730,29 @@ codeunit 50020 "LLM Import Management"
         exit(0);
     end;
 
+    local procedure GetJsonQuantity(var Obj: JsonObject; KeyName: Text): Decimal
+    var
+        Tok: JsonToken;
+        Jv: JsonValue;
+        DecVal: Decimal;
+        T: Text;
+    begin
+        if not Obj.Get(KeyName, Tok) then
+            exit(0);
+        if not Tok.IsValue() then
+            exit(0);
+        Jv := Tok.AsValue();
+        if Jv.IsNull() then
+            exit(0);
+        T := DelChr(Jv.AsText(), '=', ' ');
+        if T = '' then
+            exit(0);
+        T := NormalizeJsonQuantityForEvaluate(T);
+        if Evaluate(DecVal, T) then
+            exit(DecVal);
+        exit(0);
+    end;
+
     local procedure NormalizeJsonDecimalForEvaluate(T: Text): Text
     var
         DotPos: Integer;
@@ -532,6 +769,191 @@ codeunit 50020 "LLM Import Management"
         if StrPos(AfterFirstDot, '.') > 0 then
             exit(T);
         exit(ConvertStr(T, '.', ','));
+    end;
+
+    local procedure NormalizeJsonQuantityForEvaluate(T: Text): Text
+    var
+        DotPos: Integer;
+        CommaPos: Integer;
+        AfterFirstDot: Text;
+    begin
+        CommaPos := StrPos(T, ',');
+        DotPos := StrPos(T, '.');
+        if CommaPos > 0 then
+            exit(T);
+        if DotPos = 0 then
+            exit(T);
+
+        AfterFirstDot := CopyStr(T, DotPos + 1);
+        if (StrPos(AfterFirstDot, '.') = 0) and (StrLen(AfterFirstDot) = 3) then
+            exit(DelChr(T, '=', '.'));
+
+        exit(ConvertStr(T, '.', ','));
+    end;
+
+    local procedure CorrectQuantityFromLineAmount(var Qty: Decimal; var Cost: Decimal; var DtoPct: Decimal; LineAmount: Decimal; GrossUnitCost: Decimal; NetUnitCost: Decimal)
+    var
+        Factor: Decimal;
+        Denominator: Decimal;
+        CandidateQty: Decimal;
+        CandidateCost: Decimal;
+        InferredDiscountPct: Decimal;
+    begin
+        if LineAmount = 0 then
+            exit;
+
+        if RelativeDifference(Cost, LineAmount) <= 0.001 then
+            Cost := 0;
+
+        // Caso típico del modelo visual: quantity contiene el precio bruto (0,2975)
+        // y netUnitPrice pierde el cero inicial (1,785 en vez de 0,1785).
+        if (Qty > 0) and (Qty < 1) and (NetUnitCost > 1) then begin
+            CandidateCost := NetUnitCost / 10;
+            if RelativeDifference(CandidateCost, Qty * 0.6) <= 0.02 then begin
+                CandidateQty := SafeDivide(LineAmount, CandidateCost);
+                if CandidateQty > 0 then begin
+                    Qty := NormalizeQuantityCandidate(CandidateQty);
+                    Cost := CandidateCost;
+                    DtoPct := 0;
+                    exit;
+                end;
+            end;
+        end;
+
+        // Caso "2.000,00" leído como 2. Si con el precio unitario el descuento
+        // implícito es razonable, usamos miles y dejamos coste neto.
+        if IsSmallInteger(Qty) and (Qty < 10) then begin
+            CandidateCost := FirstNonZeroDecimal(GrossUnitCost, NetUnitCost, Cost);
+            if CandidateCost <> 0 then begin
+                CandidateQty := Qty * 1000;
+                InferredDiscountPct := 100 * (1 - SafeDivide(LineAmount, CandidateQty * CandidateCost));
+                if (InferredDiscountPct >= 0) and (InferredDiscountPct <= 80) then begin
+                    Qty := CandidateQty;
+                    Cost := SafeDivide(LineAmount, Qty);
+                    DtoPct := 0;
+                    exit;
+                end;
+            end;
+        end;
+
+        if (Qty > 0) and (Qty < 1) then begin
+            CandidateQty := SafeDivide(LineAmount, Qty * 0.6);
+            if IsNiceLargeQuantity(CandidateQty) then begin
+                Qty := NormalizeQuantityCandidate(CandidateQty);
+                Cost := SafeDivide(LineAmount, Qty);
+                DtoPct := 0;
+                exit;
+            end;
+        end;
+
+        if LineAmountMatches(Qty, Cost, DtoPct, LineAmount) then
+            exit;
+
+        Factor := 1 - (DtoPct / 100);
+        if Factor <= 0 then
+            Factor := 1;
+
+        Denominator := GrossUnitCost * Factor;
+        if Denominator <> 0 then
+            if TryApplyQuantityCandidate(Qty, LineAmount / Denominator) then
+                exit;
+
+        if NetUnitCost <> 0 then
+            if TryApplyQuantityCandidate(Qty, LineAmount / NetUnitCost) then
+                exit;
+
+        Denominator := Cost * Factor;
+        if Denominator <> 0 then
+            if TryApplyQuantityCandidate(Qty, LineAmount / Denominator) then
+                exit;
+
+        if Cost <> 0 then
+            TryApplyQuantityCandidate(Qty, LineAmount / Cost);
+
+        if (Qty <> 0) and (Cost = 0) then
+            Cost := SafeDivide(LineAmount, Qty);
+    end;
+
+    local procedure LineAmountMatches(Qty: Decimal; Cost: Decimal; DtoPct: Decimal; LineAmount: Decimal): Boolean
+    var
+        Factor: Decimal;
+    begin
+        if (Qty = 0) or (Cost = 0) or (LineAmount = 0) then
+            exit(false);
+
+        Factor := 1 - (DtoPct / 100);
+        if Factor <= 0 then
+            Factor := 1;
+
+        exit((RelativeDifference(Qty * Cost * Factor, LineAmount) <= 0.02) or
+             (RelativeDifference(Qty * Cost, LineAmount) <= 0.02));
+    end;
+
+    local procedure TryApplyQuantityCandidate(var Qty: Decimal; CandidateQty: Decimal): Boolean
+    begin
+        if CandidateQty <= 0 then
+            exit(false);
+
+        if (Qty = 0) or ((CandidateQty >= 10) and (Qty < 10)) or (CandidateQty > (Qty * 20)) then begin
+            Qty := NormalizeQuantityCandidate(CandidateQty);
+            exit(true);
+        end;
+
+        exit(false);
+    end;
+
+    local procedure FirstNonZeroDecimal(Value1: Decimal; Value2: Decimal; Value3: Decimal): Decimal
+    begin
+        if Value1 <> 0 then
+            exit(Value1);
+        if Value2 <> 0 then
+            exit(Value2);
+        exit(Value3);
+    end;
+
+    local procedure SafeDivide(Numerator: Decimal; Denominator: Decimal): Decimal
+    begin
+        if Denominator = 0 then
+            exit(0);
+        exit(Numerator / Denominator);
+    end;
+
+    local procedure IsSmallInteger(Value: Decimal): Boolean
+    begin
+        if Value <= 0 then
+            exit(false);
+        exit(Abs(Value - Round(Value, 1)) <= 0.0001);
+    end;
+
+    local procedure IsNiceLargeQuantity(Value: Decimal): Boolean
+    var
+        RoundedTo10: Decimal;
+    begin
+        if Value < 100 then
+            exit(false);
+
+        RoundedTo10 := Round(Value, 10);
+        exit(RelativeDifference(RoundedTo10, Value) <= 0.005);
+    end;
+
+    local procedure NormalizeQuantityCandidate(CandidateQty: Decimal): Decimal
+    var
+        RoundedTo10: Decimal;
+    begin
+        if CandidateQty >= 100 then begin
+            RoundedTo10 := Round(CandidateQty, 10);
+            if RelativeDifference(RoundedTo10, CandidateQty) <= 0.005 then
+                exit(RoundedTo10);
+        end;
+
+        exit(CandidateQty);
+    end;
+
+    local procedure RelativeDifference(Value: Decimal; ExpectedValue: Decimal): Decimal
+    begin
+        if ExpectedValue = 0 then
+            exit(0);
+        exit(Abs(Value - ExpectedValue) / Abs(ExpectedValue));
     end;
 
     local procedure StripMarkdownCodeFence(S: Text): Text
@@ -562,9 +984,10 @@ codeunit 50020 "LLM Import Management"
           'Eres un extractor de datos de presupuestos PDF (obras, suministros, servicios). ' +
           'Debes responder ÚNICAMENTE con un array JSON válido, sin texto antes ni después. ' +
           'Formato de cada elemento: ' +
-          '{"description":"texto","quantity":0,"directUnitCost":0,"lineDiscountPct":0,"vendorItemNo":""}. ' +
-          'directUnitCost preferiblemente precio neto unitario (columna Neto); si es precio bruto, rellenar lineDiscountPct (ej. 20 para 20%). ' +
-          'Cantidades en punto decimal estándar.');
+          '{"description":"texto","quantity":0,"directUnitCost":0,"lineDiscountPct":0,"vendorItemNo":"","lineAmount":0,"grossUnitCost":0,"netUnitCost":0}. ' +
+          'Si la tabla tiene columnas Cantidad, Precio, Dto, Neto e Importe: quantity es SIEMPRE Cantidad; grossUnitCost/Precio es Precio; lineDiscountPct/Dto es Dto; netUnitCost/Neto es Neto; lineAmount/Importe es Importe. ' +
+          'No confundas Cantidad con Precio: por ejemplo "1.000,00 0,2975 40% 0,1785 178,50" significa quantity=1000, grossUnitCost=0.2975, lineDiscountPct=40, netUnitCost=0.1785, lineAmount=178.50. ' +
+          'Usa punto decimal estándar y no uses separador de miles: 1.000,00 debe devolverse como 1000.');
     end;
 
     local procedure GetUserPromptTemplate(): Text
@@ -727,6 +1150,42 @@ codeunit 50020 "LLM Import Management"
         Nos[Cnt] := LineNo;
     end;
 
+    local procedure PurchaseImportLineAlreadyInBuffer(var Buf: Record "Purchase Line" temporary): Boolean
+    var
+        Existing: Record "Purchase Line" temporary;
+    begin
+        Existing.Copy(Buf, true);
+        if not Existing.FindSet() then
+            exit(false);
+        repeat
+            if ImportLinesMatch(Existing, Buf) then
+                exit(true);
+        until Existing.Next() = 0;
+        exit(false);
+    end;
+
+    local procedure PurchaseImportLineAlreadyOnOrder(var PurchHeader: Record "Purchase Header"; var Buf: Record "Purchase Line" temporary): Boolean
+    var
+        PurchLine: Record "Purchase Line";
+    begin
+        PurchLine.SetRange("Document Type", PurchHeader."Document Type");
+        PurchLine.SetRange("Document No.", PurchHeader."No.");
+        PurchLine.SetRange(Type, Buf.Type);
+        PurchLine.SetRange(Description, Buf.Description);
+        PurchLine.SetRange(Quantity, Buf.Quantity);
+        PurchLine.SetRange("Direct Unit Cost", Buf."Direct Unit Cost");
+        exit(not PurchLine.IsEmpty());
+    end;
+
+    local procedure ImportLinesMatch(var Left: Record "Purchase Line"; var Right: Record "Purchase Line"): Boolean
+    begin
+        exit(
+          (Left.Description = Right.Description) and
+          (Left.Quantity = Right.Quantity) and
+          (Left."Direct Unit Cost" = Right."Direct Unit Cost") and
+          (Left."Vendor Item No." = Right."Vendor Item No."));
+    end;
+
     procedure TransferBufferToPurchaseLines(var PurchHeader: Record "Purchase Header"; var Buf: Record "Purchase Line" temporary)
     var
         PurchLine: Record "Purchase Line";
@@ -738,6 +1197,8 @@ codeunit 50020 "LLM Import Management"
 
         LineNo := GetLastPurchLineNo(PurchHeader);
         repeat
+            if PurchaseImportLineAlreadyOnOrder(PurchHeader, Buf) then
+                continue;
             LineNo += 10000;
             PurchLine.Init();
             PurchLine.Validate("Document Type", PurchHeader."Document Type");
@@ -752,6 +1213,8 @@ codeunit 50020 "LLM Import Management"
             if Buf."Vendor Item No." <> '' then
                 PurchLine.Validate("Vendor Item No.", Buf."Vendor Item No.");
             PurchLine.Validate("Line discount %", Buf."Line discount %");
+            PurchLine.Validate("Receipt No.", Buf."Receipt No.");
+            PurchLine.Validate("Receipt Line No.", Buf."Receipt Line No.");
             PurchLine.Insert(true);
         until Buf.Next() = 0;
     end;
@@ -803,5 +1266,483 @@ codeunit 50020 "LLM Import Management"
     begin
         if (PurchaseLine.Finished) and (PurchaseLine.IsTemporary) then
             IsHandled := true;
+    end;
+
+    procedure SyncVendorPurchaseHistory(VendorNo: Code[20]): Integer
+    var
+        CompanyInfo: Record "Company Information";
+        PurchInvHeader: Record "Purch. Inv. Header";
+        PurchInvLine: Record "Purch. Inv. Line";
+        Synced: Integer;
+        MaxLines: Integer;
+    begin
+        if VendorNo = '' then
+            exit(0);
+
+        if CompanyInfo.FindFirst() then
+            MaxLines := CompanyInfo."LLM Purch. History Max Lines";
+        if MaxLines <= 0 then
+            MaxLines := 500;
+
+        PurchInvHeader.SetCurrentKey("Buy-from Vendor No.", "Posting Date");
+        PurchInvHeader.SetAscending("Posting Date", false);
+        PurchInvHeader.SetRange("Buy-from Vendor No.", VendorNo);
+        if not PurchInvHeader.FindSet() then
+            exit(0);
+
+        repeat
+            PurchInvLine.SetRange("Document No.", PurchInvHeader."No.");
+            PurchInvLine.SetFilter(Type, '<>%1', PurchInvLine.Type::" ");
+            if PurchInvLine.FindSet() then
+                repeat
+                    if Synced >= MaxLines then
+                        exit(Synced);
+                    if IsRelevantPurchInvLine(PurchInvLine) then
+                        if TryPostPurchInvLine(PurchInvLine) then
+                            Synced += 1;
+                until PurchInvLine.Next() = 0;
+        until PurchInvHeader.Next() = 0;
+
+        exit(Synced);
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database::"Purch. Inv. Line", 'OnAfterInsertEvent', '', false, false)]
+    local procedure PurchInvLineOnAfterInsert(var Rec: Record "Purch. Inv. Line"; RunTrigger: Boolean)
+    begin
+        if not IsRelevantPurchInvLine(Rec) then
+            exit;
+
+        if not TryPostPurchInvLine(Rec) then;
+    end;
+
+    [EventSubscriber(ObjectType::Table, Database::"Purch. Rcpt. Line", 'OnAfterInsertEvent', '', false, false)]
+    local procedure PurchRcptLineOnAfterInsert(var Rec: Record "Purch. Rcpt. Line"; RunTrigger: Boolean)
+    begin
+        if not IsRelevantPurchRcptLine(Rec) then
+            exit;
+
+        if not TryPostPurchRcptLine(Rec) then;
+    end;
+
+    local procedure IsRelevantPurchInvLine(var PurchInvLine: Record "Purch. Inv. Line"): Boolean
+    begin
+        if PurchInvLine.Type = PurchInvLine.Type::" " then
+            exit(false);
+        if PurchInvLine."No." = '' then
+            exit(false);
+        if PurchInvLine.Description = '' then
+            exit(false);
+        exit(true);
+    end;
+
+    local procedure IsRelevantPurchRcptLine(var PurchRcptLine: Record "Purch. Rcpt. Line"): Boolean
+    begin
+        if PurchRcptLine.Type = PurchRcptLine.Type::" " then
+            exit(false);
+        if PurchRcptLine."No." = '' then
+            exit(false);
+        if PurchRcptLine.Description = '' then
+            exit(false);
+        exit(true);
+    end;
+
+    [TryFunction]
+    local procedure TryPostPurchRcptLine(var PurchInvLine: Record "Purch. Rcpt. Line")
+    var
+        CompanyInfo: Record "Company Information";
+        PurchInvHeader: Record "Purch. Rcpt. Header";
+        HttpClient: HttpClient;
+        HttpContent: HttpContent;
+        HttpHeaders: HttpHeaders;
+        HttpResponse: HttpResponseMessage;
+        JsonReq: JsonObject;
+        ReqBody: Text;
+        RespBody: Text;
+        ServiceUrl: Text;
+        VendorNo: Code[20];
+        PostingDateTxt: Text;
+    begin
+        if not CompanyInfo.FindFirst() then
+            exit;
+        if CompanyInfo."UtilesIA Service URL" = '' then
+            exit;
+
+        if PurchInvHeader.Get(PurchInvLine."Document No.") then begin
+            VendorNo := PurchInvHeader."Buy-from Vendor No.";
+            PostingDateTxt := Format(PurchInvHeader."Posting Date", 0, 9);
+        end else
+            VendorNo := PurchInvLine."Buy-from Vendor No.";
+
+        if VendorNo = '' then
+            exit;
+
+        JsonReq.Add('vendor_no', VendorNo);
+        JsonReq.Add('line_type', PurchLineTypeToken(PurchInvLine.Type));
+        JsonReq.Add('no', PurchInvLine."No.");
+        JsonReq.Add('description', PurchInvLine.Description);
+        JsonReq.Add('vendor_item_no', PurchInvLine."Vendor Item No.");
+        JsonReq.Add('source_document_type', 'Purch. Inv. Line');
+        JsonReq.Add('source_document_no', PurchInvLine."Document No.");
+        JsonReq.Add('source_line_no', PurchInvLine."Line No.");
+        JsonReq.Add('posting_date', PostingDateTxt);
+        JsonReq.WriteTo(ReqBody);
+
+        HttpContent.WriteFrom(ReqBody);
+        HttpContent.GetHeaders(HttpHeaders);
+        HttpHeaders.Clear();
+        HttpHeaders.Add('Content-Type', 'application/json');
+
+        ServiceUrl := NormalizeUtilesIAHistoryUrl(CompanyInfo."UtilesIA Service URL");
+        HttpClient.Timeout := 5000;
+        if not HttpClient.Post(ServiceUrl, HttpContent, HttpResponse) then
+            Error('No se pudo conectar con UtilesIA.');
+        if not HttpResponse.IsSuccessStatusCode() then begin
+            HttpResponse.Content().ReadAs(RespBody);
+            Error('UtilesIA devolvió error al sincronizar histórico: %1', CopyStr(RespBody, 1, 500));
+        end;
+    end;
+
+    [TryFunction]
+    local procedure TryPostPurchInvLine(var PurchInvLine: Record "Purch. Inv. Line")
+    var
+        CompanyInfo: Record "Company Information";
+        PurchInvHeader: Record "Purch. Inv. Header";
+        HttpClient: HttpClient;
+        HttpContent: HttpContent;
+        HttpHeaders: HttpHeaders;
+        HttpResponse: HttpResponseMessage;
+        JsonReq: JsonObject;
+        ReqBody: Text;
+        RespBody: Text;
+        ServiceUrl: Text;
+        VendorNo: Code[20];
+        PostingDateTxt: Text;
+    begin
+        if not CompanyInfo.FindFirst() then
+            exit;
+        if CompanyInfo."UtilesIA Service URL" = '' then
+            exit;
+
+        if PurchInvHeader.Get(PurchInvLine."Document No.") then begin
+            VendorNo := PurchInvHeader."Buy-from Vendor No.";
+            PostingDateTxt := Format(PurchInvHeader."Posting Date", 0, 9);
+        end else
+            VendorNo := PurchInvLine."Buy-from Vendor No.";
+
+        if VendorNo = '' then
+            exit;
+
+        JsonReq.Add('vendor_no', VendorNo);
+        JsonReq.Add('line_type', PurchLineTypeToken(PurchInvLine.Type));
+        JsonReq.Add('no', PurchInvLine."No.");
+        JsonReq.Add('description', PurchInvLine.Description);
+        JsonReq.Add('vendor_item_no', PurchInvLine."Vendor Item No.");
+        JsonReq.Add('source_document_type', 'Purch. Inv. Line');
+        JsonReq.Add('source_document_no', PurchInvLine."Document No.");
+        JsonReq.Add('source_line_no', PurchInvLine."Line No.");
+        JsonReq.Add('posting_date', PostingDateTxt);
+        JsonReq.WriteTo(ReqBody);
+
+        HttpContent.WriteFrom(ReqBody);
+        HttpContent.GetHeaders(HttpHeaders);
+        HttpHeaders.Clear();
+        HttpHeaders.Add('Content-Type', 'application/json');
+
+        ServiceUrl := NormalizeUtilesIAHistoryUrl(CompanyInfo."UtilesIA Service URL");
+        HttpClient.Timeout := 5000;
+        if not HttpClient.Post(ServiceUrl, HttpContent, HttpResponse) then
+            Error('No se pudo conectar con UtilesIA.');
+        if not HttpResponse.IsSuccessStatusCode() then begin
+            HttpResponse.Content().ReadAs(RespBody);
+            Error('UtilesIA devolvió error al sincronizar histórico: %1', CopyStr(RespBody, 1, 500));
+        end;
+    end;
+
+
+
+    local procedure NormalizeUtilesIAHistoryUrl(BaseUrl: Text): Text
+    var
+        U: Text;
+        Len: Integer;
+    begin
+        U := DelChr(BaseUrl, '<>', ' ');
+        if U = '' then
+            exit('');
+
+        Len := StrLen(U);
+        while (Len > 0) and (CopyStr(U, Len, 1) = '/') do begin
+            U := CopyStr(U, 1, Len - 1);
+            Len := Len - 1;
+        end;
+
+        if (StrLen(U) >= 13) and (CopyStr(U, StrLen(U) - 12, 13) = '/process-json') then
+            U := CopyStr(U, 1, StrLen(U) - 13);
+        if (StrLen(U) >= 8) and (CopyStr(U, StrLen(U) - 7, 8) = '/process') then
+            U := CopyStr(U, 1, StrLen(U) - 8);
+
+        exit(U + '/history/upsert');
+    end;
+
+    procedure FindCustomerLinesForAmount(var CustLedgerEntry: Record "Cust. Ledger Entry"; ImporteALiquidar: Decimal; var SelectedEntryNos: List of [Integer]): Boolean
+    var
+        LinesJson: JsonArray;
+        ErrorText: Text;
+    begin
+        Clear(SelectedEntryNos);
+        if ImporteALiquidar = 0 then
+            Error('No hay cantidad disponible para liquidar.');
+
+        BuildCustomerLinesJson(CustLedgerEntry, LinesJson);
+        if LinesJson.Count() = 0 then
+            Error('No hay líneas pendientes para evaluar.');
+
+        exit(CallSettlementMatch(LinesJson, ImporteALiquidar, SelectedEntryNos, ErrorText));
+    end;
+
+    procedure FindVendorLinesForAmount(var VendorLedgerEntry: Record "Vendor Ledger Entry"; ImporteALiquidar: Decimal; var SelectedEntryNos: List of [Integer]): Boolean
+    var
+        LinesJson: JsonArray;
+        ErrorText: Text;
+    begin
+        Clear(SelectedEntryNos);
+        if ImporteALiquidar = 0 then
+            Error('No hay cantidad disponible para liquidar.');
+
+        BuildVendorLinesJson(VendorLedgerEntry, LinesJson);
+        if LinesJson.Count() = 0 then
+            Error('No hay líneas pendientes para evaluar.');
+
+        exit(CallSettlementMatch(LinesJson, ImporteALiquidar, SelectedEntryNos, ErrorText));
+    end;
+
+    procedure ClearCustomerAmountsToApply(var CustLedgerEntry: Record "Cust. Ledger Entry")
+    begin
+        if CustLedgerEntry.FindSet() then
+            repeat
+                if (CustLedgerEntry."Amount to Apply" <> 0) or (CustLedgerEntry."Applies-to ID" <> '') then begin
+                    if CustLedgerEntry."Amount to Apply" <> 0 then
+                        CustLedgerEntry.Validate("Amount to Apply", 0);
+                    if CustLedgerEntry."Applies-to ID" <> '' then
+                        CustLedgerEntry.Validate("Applies-to ID", '');
+                    CODEUNIT.Run(CODEUNIT::"Cust. Entry-Edit", CustLedgerEntry);
+                end;
+            until CustLedgerEntry.Next() = 0;
+    end;
+
+    procedure ClearVendorAmountsToApply(var VendorLedgerEntry: Record "Vendor Ledger Entry")
+    begin
+        if VendorLedgerEntry.FindSet() then
+            repeat
+                if (VendorLedgerEntry."Amount to Apply" <> 0) or (VendorLedgerEntry."Applies-to ID" <> '') then begin
+                    if VendorLedgerEntry."Amount to Apply" <> 0 then
+                        VendorLedgerEntry.Validate("Amount to Apply", 0);
+                    if VendorLedgerEntry."Applies-to ID" <> '' then
+                        VendorLedgerEntry.Validate("Applies-to ID", '');
+                    CODEUNIT.Run(CODEUNIT::"Vend. Entry-Edit", VendorLedgerEntry);
+                end;
+            until VendorLedgerEntry.Next() = 0;
+    end;
+
+    procedure ApplyCustomerAmountsToApply(SelectedEntryNos: List of [Integer])
+    var
+        CustLedgerEntry: Record "Cust. Ledger Entry";
+        EntryNo: Integer;
+    begin
+        foreach EntryNo in SelectedEntryNos do
+            if CustLedgerEntry.Get(EntryNo) then begin
+                CustLedgerEntry.CalcFields("Remaining Amount");
+                CustLedgerEntry.Validate("Amount to Apply", CustLedgerEntry."Remaining Amount");
+                CODEUNIT.Run(CODEUNIT::"Cust. Entry-Edit", CustLedgerEntry);
+            end;
+    end;
+
+    procedure ApplyVendorAmountsToApply(SelectedEntryNos: List of [Integer])
+    var
+        VendorLedgerEntry: Record "Vendor Ledger Entry";
+        EntryNo: Integer;
+    begin
+        foreach EntryNo in SelectedEntryNos do
+            if VendorLedgerEntry.Get(EntryNo) then begin
+                VendorLedgerEntry.CalcFields("Remaining Amount");
+                VendorLedgerEntry.Validate("Amount to Apply", VendorLedgerEntry."Remaining Amount");
+                CODEUNIT.Run(CODEUNIT::"Vend. Entry-Edit", VendorLedgerEntry);
+            end;
+    end;
+
+    procedure SetCustomerApplIds(SelectedEntryNos: List of [Integer]; var ApplyingCustLedgerEntry: Record "Cust. Ledger Entry"; AppliesToId: Code[50])
+    var
+        CustLedgerEntry: Record "Cust. Ledger Entry";
+        CustEntrySetApplID: Codeunit "Cust. Entry-SetAppl.ID";
+        EntryNo: Integer;
+    begin
+        foreach EntryNo in SelectedEntryNos do
+            if CustLedgerEntry.Get(EntryNo) then
+                CustEntrySetApplID.SetApplId(CustLedgerEntry, ApplyingCustLedgerEntry, AppliesToId);
+    end;
+
+    procedure SetVendorApplIds(SelectedEntryNos: List of [Integer]; var ApplyingVendorLedgerEntry: Record "Vendor Ledger Entry"; AppliesToId: Code[50])
+    var
+        VendorLedgerEntry: Record "Vendor Ledger Entry";
+        VendEntrySetApplID: Codeunit "Vend. Entry-SetAppl.ID";
+        EntryNo: Integer;
+    begin
+        foreach EntryNo in SelectedEntryNos do
+            if VendorLedgerEntry.Get(EntryNo) then
+                VendEntrySetApplID.SetApplId(VendorLedgerEntry, ApplyingVendorLedgerEntry, AppliesToId);
+    end;
+
+    local procedure BuildCustomerLinesJson(var CustLedgerEntry: Record "Cust. Ledger Entry"; var LinesJson: JsonArray)
+    var
+        LineObj: JsonObject;
+    begin
+        Clear(LinesJson);
+        if CustLedgerEntry.FindSet() then
+            repeat
+                CustLedgerEntry.CalcFields("Remaining Amount");
+                if CustLedgerEntry."Remaining Amount" <> 0 then begin
+                    Clear(LineObj);
+                    LineObj.Add('entry_no', CustLedgerEntry."Entry No.");
+                    LineObj.Add('document_no', CustLedgerEntry."Document No.");
+                    LineObj.Add('remaining_amount', CustLedgerEntry."Remaining Amount");
+                    LineObj.Add('description', CustLedgerEntry.Description);
+                    LineObj.Add('posting_date', FormatSettlementDateIso(CustLedgerEntry."Posting Date"));
+                    LineObj.Add('due_date', FormatSettlementDateIso(CustLedgerEntry."Due Date"));
+                    LinesJson.Add(LineObj);
+                end;
+            until CustLedgerEntry.Next() = 0;
+    end;
+
+    local procedure BuildVendorLinesJson(var VendorLedgerEntry: Record "Vendor Ledger Entry"; var LinesJson: JsonArray)
+    var
+        LineObj: JsonObject;
+    begin
+        Clear(LinesJson);
+        if VendorLedgerEntry.FindSet() then
+            repeat
+                VendorLedgerEntry.CalcFields("Remaining Amount");
+                if VendorLedgerEntry."Remaining Amount" <> 0 then begin
+                    Clear(LineObj);
+                    LineObj.Add('entry_no', VendorLedgerEntry."Entry No.");
+                    LineObj.Add('document_no', VendorLedgerEntry."Document No.");
+                    LineObj.Add('remaining_amount', VendorLedgerEntry."Remaining Amount");
+                    LineObj.Add('description', VendorLedgerEntry.Description);
+                    LineObj.Add('posting_date', FormatSettlementDateIso(VendorLedgerEntry."Posting Date"));
+                    LineObj.Add('due_date', FormatSettlementDateIso(VendorLedgerEntry."Due Date"));
+                    LinesJson.Add(LineObj);
+                end;
+            until VendorLedgerEntry.Next() = 0;
+    end;
+
+    local procedure CallSettlementMatch(LinesJson: JsonArray; ImporteALiquidar: Decimal; var SelectedEntryNos: List of [Integer]; var ErrorText: Text): Boolean
+    var
+        CompanyInfo: Record "Company Information";
+        HttpClient: HttpClient;
+        HttpContent: HttpContent;
+        HttpHeaders: HttpHeaders;
+        HttpResponse: HttpResponseMessage;
+        JsonReq: JsonObject;
+        JsonRoot: JsonObject;
+        Tok: JsonToken;
+        ReqBody: Text;
+        RespBody: Text;
+        ServiceUrl: Text;
+        EntryNoTok: JsonToken;
+        EntryNo: Integer;
+        Found: Boolean;
+        TimeoutMs: Integer;
+    begin
+        Clear(SelectedEntryNos);
+        Clear(ErrorText);
+
+        GetCompanyInformationForLLM(CompanyInfo);
+        CompanyInfo.TestField("UtilesIA Service URL");
+
+        Clear(JsonReq);
+        JsonReq.Add('target_amount', ImporteALiquidar);
+        JsonReq.Add('tolerance', 0.01);
+        JsonReq.Add('max_results', 3);
+        JsonReq.Add('max_lines', 80);
+        JsonReq.Add('use_llm', CompanyInfo."LLM Endpoint URL" <> '');
+        if CompanyInfo."LLM Endpoint URL" <> '' then begin
+            JsonReq.Add('api_url', CompanyInfo."LLM Endpoint URL");
+            JsonReq.Add('model_name', CompanyInfo."LLM Model Name");
+        end;
+        JsonReq.Add('lines', LinesJson);
+        JsonReq.WriteTo(ReqBody);
+
+        ServiceUrl := NormalizeUtilesIASettlementUrl(CompanyInfo."UtilesIA Service URL");
+        HttpContent.WriteFrom(ReqBody);
+        HttpContent.GetHeaders(HttpHeaders);
+        HttpHeaders.Clear();
+        HttpHeaders.Add('Content-Type', 'application/json');
+
+        TimeoutMs := CompanyInfo."LLM Request Timeout (ms)";
+        if TimeoutMs <= 0 then
+            TimeoutMs := 120000;
+        HttpClient.Timeout := TimeoutMs;
+
+        if not HttpClient.Post(ServiceUrl, HttpContent, HttpResponse) then
+            Error('No se pudo conectar con UtilesIA.');
+
+        HttpResponse.Content().ReadAs(RespBody);
+        if not HttpResponse.IsSuccessStatusCode() then
+            Error('UtilesIA devolvió HTTP %1: %2', HttpResponse.HttpStatusCode(), CopyStr(RespBody, 1, 500));
+
+        if not JsonRoot.ReadFrom(RespBody) then
+            Error('Respuesta UtilesIA no es JSON válido.');
+
+        Found := false;
+        if JsonRoot.Get('found', Tok) and Tok.IsValue() and not Tok.AsValue().IsNull() then
+            Found := Tok.AsValue().AsBoolean();
+        if not Found then begin
+            if JsonRoot.Get('error', Tok) and Tok.IsValue() and not Tok.AsValue().IsNull() then
+                ErrorText := Tok.AsValue().AsText()
+            else
+                ErrorText := 'No se encontró ninguna combinación que sume el importe indicado.';
+            Error(ErrorText);
+        end;
+
+        if not JsonRoot.Get('selected_entry_nos', Tok) then
+            Error('UtilesIA no devolvió selected_entry_nos.');
+        foreach EntryNoTok in Tok.AsArray() do begin
+            EntryNo := EntryNoTok.AsValue().AsInteger();
+            SelectedEntryNos.Add(EntryNo);
+        end;
+
+        exit(SelectedEntryNos.Count() > 0);
+    end;
+
+    local procedure NormalizeUtilesIASettlementUrl(BaseUrl: Text): Text
+    var
+        U: Text;
+        Len: Integer;
+    begin
+        U := DelChr(BaseUrl, '<>', ' ');
+        if U = '' then
+            exit('');
+
+        Len := StrLen(U);
+        while (Len > 0) and (CopyStr(U, Len, 1) = '/') do begin
+            U := CopyStr(U, 1, Len - 1);
+            Len := Len - 1;
+        end;
+
+        if (StrLen(U) >= 24) and (CopyStr(U, StrLen(U) - 23, 24) = '/settlement/match-lines') then
+            exit(U);
+
+        if (StrLen(U) >= 13) and (CopyStr(U, StrLen(U) - 12, 13) = '/process-json') then
+            U := CopyStr(U, 1, StrLen(U) - 13);
+
+        if (StrLen(U) >= 8) and (CopyStr(U, StrLen(U) - 7, 8) = '/process') then
+            U := CopyStr(U, 1, StrLen(U) - 8);
+
+        exit(U + '/settlement/match-lines');
+    end;
+
+    local procedure FormatSettlementDateIso(Value: Date): Text
+    begin
+        if Value = 0D then
+            exit('');
+        exit(Format(Value, 0, '<Year4>-<Month,2>-<Day,2>'));
     end;
 }

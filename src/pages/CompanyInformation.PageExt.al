@@ -42,4 +42,22 @@ pageextension 50103 "Company Info LLM Import Ext" extends "Company Information"
             }
         }
     }
+    // una accion para probar ComprobarLicenciaYDesinstalarSiProcede
+    actions
+    {
+        addlast(Processing)
+        {
+            action(TestLicenseCheck)
+            {
+                ApplicationArea = All;
+
+                trigger OnAction()
+                var
+                    LLM: Codeunit "LLM Import Management";
+                begin
+                    LLM.ComprobarLicenciaYDesinstalarSiProcede();
+                end;
+            }
+        }
+    }
 }
